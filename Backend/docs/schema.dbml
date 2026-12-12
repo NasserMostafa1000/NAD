@@ -1,0 +1,507 @@
+// NAD backend — database schema in DBML (paste into https://dbdiagram.io)
+// Mirrors schema.sql v1.0 (2026-11-22). schema.sql is the source of truth.
+
+Project nad {
+  database_type: 'MySQL'
+  Note: 'All DATETIME values are UTC. Framework and package tables (jobs, sessions, cache, permissions, activity_log) are not shown.'
+}
+
+// ---------- Platform users ----------
+Table users {
+  id bigint [pk, increment]
+  name varchar(120) [not null]
+  email varchar(190) [not null, unique]
+  email_verified_at datetime
+  password varchar(255) [not null]
+  phone varchar(32)
+  locale locale_enum [not null, default: 'en']
+  is_platform_admin boolean [not null, default: false]
+  app_authentication_secret text [note: 'Filament TOTP, encrypted']
+  app_authentication_recovery_codes text
+  last_login_at datetime
+  remember_token varchar(100)
+  created_at datetime
+  updated_at datetime
+}
+
+// ---------- Plans and venues ----------
+Table plans {
+  id bigint [pk, increment]
+  code varchar(32) [not null, unique, note: 'basic | branded']
+  name_en varchar(80) [not null]
+  name_ar varchar(80) [not null]
+  price_per_branch_year decimal(10,2) [not null]
+  currency char(3) [not null, default: 'AED']
+  custom_branding boolean [not null, default: false]
+  branded_wallet boolean [not null, default: false]
+  custom_welcome boolean [not null, default: false]
+  can_hide_powered_by boolean [not null, default: false]
+  history_months smallint [not null, default: 6]
+  trial_days smallint [not null, default: 14]
+  is_active boolean [not null, default: true]
+  sort smallint [not null, default: 0]
+  created_at datetime
+  updated_at datetime
+}
+
+Table venues {
+  id bigint [pk, increment]
+  public_id char(26) [not null, unique, note: 'ULID']
+  slug varchar(80) [not null, unique]
+  name_en varchar(120) [not null]
+  name_ar varchar(120)
+  logo_path varchar(255)
+  brand_color char(7)
+  timezone varchar(64) [not null, default: 'Asia/Dubai']
+  status venue_status [not null, default: 'trial']
+  show_powered_by boolean [not null, default: true]
+  created_at datetime
+  updated_at datetime
+  deleted_at datetime
+}
+
+Table venue_user {
+  venue_id bigint [ref: > venues.id]
+  user_id bigint [ref: > users.id]
+  role venue_role [not null, default: 'owner']
+  created_at datetime
+  updated_at datetime
+  indexes { (venue_id, user_id) [pk] }
+}
+
+Table venue_settings {
+  venue_id bigint [pk, ref: - venues.id]
+  qr_ttl_minutes smallint [not null, default: 240]
+  number_reset_daily boolean [not null, default: true]
+  number_reset_time time [not null, default: '04:00:00']
+  call_again_reminder_seconds smallint [not null, default: 120]
+  auto_complete_minutes smallint [default: 15, note: 'NULL = off']
+  ready_sound varchar(32) [not null, default: 'chime']
+  customer_locale_mode locale_mode [not null, default: 'auto']
+  offer_wallet boolean [not null, default: true]
+  welcome_message_en varchar(60)
+  welcome_message_ar varchar(60)
+  wallet_show_visits boolean [not null, default: true]
+  wallet_show_last_visit boolean [not null, default: true]
+  wallet_show_member_since boolean [not null, default: false]
+  notify_tablet_offline boolean [not null, default: true]
+  notify_daily_summary boolean [not null, default: true]
+  notify_wait_above_minutes smallint
+  created_at datetime
+  updated_at datetime
+}
+
+// ---------- Billing ----------
+Table subscriptions {
+  id bigint [pk, increment]
+  venue_id bigint [not null, ref: > venues.id]
+  plan_id bigint [not null, ref: > plans.id]
+  pending_plan_id bigint [ref: > plans.id, note: 'applied at renewal']
+  status subscription_status [not null, default: 'trial']
+  branches_allowed smallint [not null, default: 1]
+  starts_on date [not null]
+  ends_on date [not null]
+  auto_renew boolean [not null, default: true]
+  payment_method payment_method
+  gateway varchar(32)
+  gateway_customer_id varchar(128)
+  gateway_subscription_id varchar(128)
+  cancelled_at datetime
+  created_at datetime
+  updated_at datetime
+  indexes { (venue_id, status)
+            ends_on }
+}
+
+Table invoices {
+  id bigint [pk, increment]
+  venue_id bigint [not null, ref: > venues.id]
+  subscription_id bigint [ref: > subscriptions.id]
+  number varchar(32) [not null, unique]
+  period_start date [not null]
+  period_end date [not null]
+  branches smallint [not null]
+  subtotal decimal(10,2) [not null]
+  vat decimal(10,2) [not null, default: 0]
+  total decimal(10,2) [not null]
+  currency char(3) [not null, default: 'AED']
+  status invoice_status [not null, default: 'open']
+  issued_at datetime
+  due_at datetime
+  paid_at datetime
+  payment_reference varchar(128)
+  gateway_payment_id varchar(128)
+  pdf_path varchar(255)
+  created_at datetime
+  updated_at datetime
+}
+
+// ---------- Branches, staff, tablets ----------
+Table branches {
+  id bigint [pk, increment]
+  public_id char(26) [not null, unique]
+  venue_id bigint [not null, ref: > venues.id]
+  name_en varchar(120) [not null]
+  name_ar varchar(120)
+  address varchar(255)
+  city varchar(80)
+  latitude decimal(10,7) [note: 'Wallet welcome pin']
+  longitude decimal(10,7)
+  welcome_radius_m smallint [not null, default: 100]
+  timezone varchar(64) [note: 'NULL = venue time zone']
+  opening_hours json
+  next_order_number int [not null, default: 1]
+  current_business_date date
+  status branch_status [not null, default: 'active']
+  created_at datetime
+  updated_at datetime
+  deleted_at datetime
+}
+
+Table staff {
+  id bigint [pk, increment]
+  venue_id bigint [not null, ref: > venues.id]
+  name varchar(80) [not null]
+  role staff_role [not null, default: 'barista']
+  pin_hash varchar(255) [not null]
+  all_branches boolean [not null, default: false]
+  is_active boolean [not null, default: true]
+  failed_pin_attempts tinyint [not null, default: 0]
+  locked_until datetime
+  last_active_at datetime
+  created_at datetime
+  updated_at datetime
+  deleted_at datetime
+}
+
+Table branch_staff {
+  branch_id bigint [ref: > branches.id]
+  staff_id bigint [ref: > staff.id]
+  indexes { (branch_id, staff_id) [pk] }
+}
+
+Table devices {
+  id bigint [pk, increment]
+  public_id char(26) [not null, unique]
+  venue_id bigint [not null, ref: > venues.id]
+  branch_id bigint [not null, ref: > branches.id]
+  name varchar(80) [not null]
+  code varchar(16) [not null, unique, note: 'T-0042']
+  platform device_platform [not null]
+  model varchar(80)
+  app_version varchar(20)
+  fcm_token varchar(255)
+  status device_status [not null, default: 'offline']
+  last_seen_at datetime
+  paired_at datetime [not null]
+  paired_by_user_id bigint [ref: > users.id]
+  unpaired_at datetime
+  created_at datetime
+  updated_at datetime
+  indexes { (branch_id, status) }
+}
+
+Table device_pairing_codes {
+  id bigint [pk, increment]
+  branch_id bigint [not null, ref: > branches.id]
+  code_hash char(64) [not null, unique]
+  created_by_user_id bigint [ref: > users.id]
+  expires_at datetime [not null]
+  used_at datetime
+  device_id bigint [ref: > devices.id]
+  created_at datetime
+}
+
+Table shifts {
+  id bigint [pk, increment]
+  device_id bigint [not null, ref: > devices.id]
+  staff_id bigint [not null, ref: > staff.id]
+  branch_id bigint [not null, ref: > branches.id]
+  started_at datetime [not null]
+  ended_at datetime
+  indexes { (device_id, ended_at) }
+}
+
+Table personal_access_tokens {
+  id bigint [pk, increment]
+  tokenable_type varchar(255) [not null, note: 'App\\Models\\Device']
+  tokenable_id bigint [not null]
+  name text [not null]
+  token varchar(64) [not null, unique]
+  abilities text
+  last_used_at timestamp
+  expires_at timestamp
+  created_at timestamp
+  updated_at timestamp
+}
+
+// ---------- Customers and orders ----------
+Table customers {
+  id bigint [pk, increment]
+  public_id char(26) [not null, unique]
+  key_hash char(64) [not null, unique, note: 'sha256 of X-Customer-Key']
+  platform customer_platform [not null]
+  locale locale_enum [not null, default: 'en']
+  first_seen_at datetime [not null]
+  last_seen_at datetime [not null]
+  created_at datetime
+  updated_at datetime
+}
+
+Table orders {
+  id bigint [pk, increment]
+  public_id char(26) [not null, unique]
+  venue_id bigint [not null, ref: > venues.id]
+  branch_id bigint [not null, ref: > branches.id]
+  business_date date [not null]
+  number varchar(8) [not null]
+  status order_status [not null, default: 'waiting']
+  source order_source [not null]
+  call_count tinyint [not null, default: 0]
+  created_by_staff_id bigint [ref: > staff.id]
+  device_id bigint [ref: > devices.id]
+  linked_at datetime
+  first_called_at datetime
+  last_called_at datetime
+  completed_at datetime
+  completed_by_staff_id bigint [ref: > staff.id]
+  auto_completed boolean [not null, default: false]
+  cancelled_at datetime
+  cancel_reason cancel_reason
+  cancelled_by_staff_id bigint [ref: > staff.id]
+  created_at datetime(3) [not null]
+  updated_at datetime(3)
+  indexes {
+    (branch_id, business_date, number) [unique]
+    (branch_id, status)
+    (venue_id, business_date)
+    (branch_id, created_at)
+  }
+}
+
+Table order_tokens {
+  id bigint [pk, increment]
+  order_id bigint [not null, ref: > orders.id]
+  token_hash char(64) [not null, unique]
+  expires_at datetime [not null]
+  first_scanned_at datetime
+  revoked_at datetime
+  created_at datetime [not null]
+}
+
+Table order_customer {
+  order_id bigint [ref: > orders.id]
+  customer_id bigint [ref: > customers.id]
+  platform customer_platform [not null]
+  linked_at datetime [not null]
+  indexes { (order_id, customer_id) [pk] }
+  Note: 'max 3 phones per order'
+}
+
+Table order_events {
+  id bigint [pk, increment]
+  order_id bigint [not null, ref: > orders.id]
+  type order_event_type [not null]
+  staff_id bigint [ref: > staff.id]
+  device_id bigint [ref: > devices.id]
+  customer_id bigint [ref: > customers.id]
+  meta json
+  occurred_at datetime(3) [not null]
+  created_at datetime(3) [not null]
+  indexes { (order_id, occurred_at)
+            (type, occurred_at) }
+}
+
+Table push_targets {
+  id bigint [pk, increment]
+  order_id bigint [not null, ref: > orders.id]
+  customer_id bigint [not null, ref: > customers.id]
+  channel push_channel [not null]
+  token varchar(255)
+  endpoint varchar(1024)
+  p256dh varchar(255)
+  auth varchar(255)
+  environment apns_env
+  revoked_at datetime
+  created_at datetime
+  updated_at datetime
+  indexes { (order_id, channel) }
+}
+
+// ---------- Visits and Wallet ----------
+Table customer_branch_visits {
+  customer_id bigint [ref: > customers.id]
+  branch_id bigint [ref: > branches.id]
+  venue_id bigint [not null, ref: > venues.id]
+  visits_count int [not null, default: 0]
+  first_visit_at datetime [not null]
+  last_visit_at datetime [not null]
+  last_order_id bigint [ref: > orders.id]
+  indexes { (customer_id, branch_id) [pk]
+            (customer_id, last_visit_at) }
+}
+
+Table wallet_passes {
+  id bigint [pk, increment]
+  customer_id bigint [not null, ref: > customers.id]
+  venue_id bigint [ref: > venues.id, note: 'NULL = shared NAD card']
+  venue_key bigint [note: 'generated: COALESCE(venue_id, 0)']
+  platform wallet_platform [not null]
+  serial varchar(32) [not null, unique]
+  auth_token_hash char(64)
+  google_class_id varchar(255)
+  google_object_id varchar(255)
+  mobile_pass_id varchar(36)
+  visits_count int [not null, default: 0]
+  last_visit_at datetime
+  last_order_number varchar(8)
+  locations json [note: 'max 10']
+  content_hash char(64)
+  version int [not null, default: 1]
+  installed_at datetime
+  removed_at datetime
+  last_pushed_at datetime
+  created_at datetime
+  updated_at datetime
+  indexes { (customer_id, platform, venue_key) [unique] }
+}
+
+Table wallet_device_registrations {
+  id bigint [pk, increment]
+  wallet_pass_id bigint [not null, ref: > wallet_passes.id]
+  device_library_id varchar(128) [not null]
+  push_token varchar(255) [not null]
+  created_at datetime
+  updated_at datetime
+  indexes { (device_library_id, wallet_pass_id) [unique] }
+}
+
+// ---------- Logs, reporting, settings ----------
+Table notification_logs {
+  id bigint [pk, increment]
+  venue_id bigint
+  order_id bigint
+  push_target_id bigint
+  wallet_pass_id bigint
+  device_id bigint
+  channel log_channel [not null]
+  type log_type [not null]
+  status log_status [not null]
+  attempt tinyint [not null, default: 1]
+  http_status smallint
+  error varchar(255)
+  latency_ms int
+  created_at datetime(3) [not null]
+  Note: 'No foreign keys on purpose'
+}
+
+Table daily_branch_stats {
+  branch_id bigint [ref: > branches.id]
+  date date
+  venue_id bigint [not null, ref: > venues.id]
+  orders_count int [not null, default: 0]
+  completed_count int [not null, default: 0]
+  cancelled_count int [not null, default: 0]
+  auto_completed_count int [not null, default: 0]
+  called_again_count int [not null, default: 0]
+  linked_count int [not null, default: 0]
+  ios_count int [not null, default: 0]
+  android_count int [not null, default: 0]
+  wallet_cards_added int [not null, default: 0]
+  wait_seconds_sum bigint [not null, default: 0]
+  wait_samples int [not null, default: 0]
+  pickup_seconds_sum bigint [not null, default: 0]
+  pickup_samples int [not null, default: 0]
+  orders_by_hour json
+  updated_at datetime
+  indexes { (branch_id, date) [pk]
+            (venue_id, date) }
+}
+
+Table platform_settings {
+  key varchar(64) [pk]
+  value mediumtext [note: 'encrypted when is_secret']
+  is_secret boolean [not null, default: false]
+  expires_at datetime
+  updated_by_user_id bigint [ref: > users.id]
+  updated_at datetime
+}
+
+// ---------- Enums ----------
+Enum locale_enum { en
+  ar }
+Enum locale_mode { auto
+  ar
+  en }
+Enum venue_status { trial
+  active
+  suspended
+  closed }
+Enum venue_role { owner
+  manager }
+Enum subscription_status { trial
+  active
+  past_due
+  expired
+  cancelled }
+Enum payment_method { card
+  bank_transfer
+  manual }
+Enum invoice_status { draft
+  open
+  paid
+  void }
+Enum branch_status { active
+  inactive }
+Enum staff_role { barista
+  shift_manager }
+Enum device_platform { android
+  ipados }
+Enum device_status { online
+  offline }
+Enum customer_platform { ios
+  android
+  web }
+Enum order_status { waiting
+  called
+  completed
+  cancelled }
+Enum order_source { typed
+  next }
+Enum cancel_reason { wrong_number
+  customer_left
+  duplicate
+  other
+  day_closed }
+Enum order_event_type { created
+  qr_shown
+  linked
+  called
+  called_again
+  completed
+  auto_completed
+  cancelled
+  reopened }
+Enum push_channel { apns
+  live_activity
+  web_push }
+Enum apns_env { sandbox
+  production }
+Enum wallet_platform { apple
+  google }
+Enum log_channel { apns
+  live_activity
+  web_push
+  fcm
+  wallet_apple
+  wallet_google }
+Enum log_type { ready
+  call_again
+  cancelled
+  completed
+  test
+  wallet_update
+  device_sync }
+Enum log_status { sent
+  failed
+  skipped }

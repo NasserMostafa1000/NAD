@@ -1,0 +1,1085 @@
+openapi: 3.1.0
+info:
+  title: NAD API
+  version: 1.0.0
+  summary: Device (tablet), customer (App Clip / web page) and Apple Wallet APIs for NAD.
+  description: |
+    Contract for NAD Phase 1. Requirement IDs (FR-…, BR-…) refer to the NAD SRS.
+
+    Conventions
+    - JSON keys are snake_case. Times are ISO-8601 UTC (`2026-11-22T08:21:04Z`).
+    - Public IDs are ULIDs (26 chars). Numeric database IDs are never exposed.
+    - Errors always use the `Error` shape with a stable machine `code`.
+    - Device write calls accept `Idempotency-Key`; a repeated key within 24 h returns the first response.
+    - Owner and admin panels are Filament (server-rendered) and are not part of this API.
+  contact:
+    name: D-INDEX
+servers:
+  - url: http://127.0.0.1:8000
+    description: Local API host
+  - url: /
+    description: Same origin as Swagger page
+  - url: https://{APP_DOMAIN}
+    description: Production / staging
+    variables:
+      APP_DOMAIN:
+        default: nad.example
+tags:
+  - name: demo
+    description: Configurable local demo credentials (NAD_DEMO_* in .env).
+  - name: device
+    description: Barista tablet (Flutter). Auth = Sanctum token from pairing.
+  - name: customer
+    description: Customer App Clip (iOS) and web page (Android). Auth = order token in the path.
+  - name: apple-wallet
+    description: Apple Wallet web service (paths fixed by Apple; webServiceURL = https://{APP_DOMAIN}/wallet/apple).
+  - name: webhooks
+    description: Google Wallet callbacks and payment gateway webhooks.
+
+paths:
+  # -------------------------------------------------------------------- demo
+  /api/v1/demo:
+    get:
+      tags: [demo]
+      operationId: getDemoCredentials
+      summary: Local demo emails, passwords, PIN and pairing code
+      description: |
+        Enabled when `NAD_DEMO_EXPOSE=true` (default outside production).
+        Change values in `.env` (`NAD_DEMO_*`) then run `php artisan nad:demo --reseed`.
+        Frontends (Owner Dashboard / Barista) call this to prefill forms.
+      security: []
+      responses:
+        '200':
+          description: Current demo credentials
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+                  owner:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      email: { type: string }
+                      password: { type: string }
+                  admin:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      email: { type: string }
+                      password: { type: string }
+                  tablet:
+                    type: object
+                    properties:
+                      pairing_code: { type: string }
+                  staff:
+                    type: object
+                    properties:
+                      pin: { type: string }
+        '404':
+          description: Demo expose disabled
+
+  # ------------------------------------------------------------------ device
+  /api/v1/device/pair:
+    post:
+      tags: [device]
+      operationId: pairDevice
+      summary: Pair a tablet with a 6-character code (FR-BAR-01)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name, platform]
+              properties:
+                code: { type: string, minLength: 6, maxLength: 6, example: 4F7K29 }
+                name: { type: string, maxLength: 80, example: Counter tablet }
+                platform: { type: string, enum: [android, ipados] }
+                model: { type: string, example: Galaxy Tab A9+ }
+                app_version: { type: string, example: 1.0.0 }
+                fcm_token: { type: string }
+      responses:
+        '201':
+          description: Paired. Store `token` securely; send it as Bearer on every call.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, device, bootstrap]
+                properties:
+                  token: { type: string, example: 12|q8Z… }
+                  device: { $ref: '#/components/schemas/Device' }
+                  bootstrap: { $ref: '#/components/schemas/Bootstrap' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '410':
+          description: Code expired or already used (`pairing_code_invalid`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /api/v1/device/bootstrap:
+    get:
+      tags: [device]
+      operationId: getBootstrap
+      summary: Everything the tablet needs at start (FR-BAR-16)
+      security: [{ deviceToken: [] }]
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/Bootstrap' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/DeviceBlocked' }
+
+  /api/v1/device/heartbeat:
+    post:
+      tags: [device]
+      operationId: heartbeat
+      summary: Keep-alive every 30 s (FR-BAR-17)
+      security: [{ deviceToken: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                app_version: { type: string }
+                battery: { type: integer, minimum: 0, maximum: 100 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server_time: { type: string, format: date-time }
+                  settings_version: { type: integer, description: Refetch bootstrap when this changes }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/device/fcm-token:
+    put:
+      tags: [device]
+      operationId: updateFcmToken
+      summary: Update the tablet's FCM token
+      security: [{ deviceToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fcm_token]
+              properties:
+                fcm_token: { type: string }
+      responses:
+        '204': { description: Saved }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/device/staff:
+    get:
+      tags: [device]
+      operationId: listStaff
+      summary: Staff who may sign in at this branch (FR-BAR-03)
+      security: [{ deviceToken: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Staff' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/device/shifts:
+    post:
+      tags: [device]
+      operationId: startShift
+      summary: Start a shift with staff ID and PIN (FR-BAR-03)
+      security: [{ deviceToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [staff_id, pin]
+              properties:
+                staff_id: { type: string, description: Staff public ID }
+                pin: { type: string, pattern: '^[0-9]{4}$' }
+      responses:
+        '201':
+          description: Shift started; ends any open shift on this tablet.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Shift' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422':
+          description: Wrong PIN (`pin_invalid`, includes `attempts_left`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '423':
+          description: Staff locked for 5 minutes (`staff_locked`, includes `locked_until`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/v1/device/shifts/current:
+    delete:
+      tags: [device]
+      operationId: endShift
+      summary: End the current shift
+      security: [{ deviceToken: [] }]
+      responses:
+        '204': { description: Ended }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/device/orders:
+    get:
+      tags: [device]
+      operationId: listOrders
+      summary: Active orders, or today's orders (FR-BAR-08, FR-BAR-14)
+      security: [{ deviceToken: [] }]
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [active, today], default: active }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/OrderStatus' }
+        - name: q
+          in: query
+          description: Order number search
+          schema: { type: string, maxLength: 8 }
+      responses:
+        '200':
+          description: Newest first, with today's counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Order' }
+                  counts: { $ref: '#/components/schemas/OrderCounts' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [device]
+      operationId: createOrder
+      summary: Create an order by number or with Next (FR-BAR-04, FR-BAR-05, BR-01…BR-04)
+      description: |
+        Send either `number` or `next: true`. If `number` is already active today the existing order is returned
+        with 200 (no duplicate). If it was completed or cancelled today the response is 409 `order_number_used`
+        with the order, so the tablet can offer Reopen.
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                number: { type: string, pattern: '^[0-9A-Za-z]{1,8}$', example: '125' }
+                next: { type: boolean, example: true }
+                occurred_at: { type: string, format: date-time, description: Device time, for offline replay }
+              oneOf:
+                - required: [number]
+                - required: [next]
+      responses:
+        '201':
+          description: Created
+          content: { application/json: { schema: { $ref: '#/components/schemas/OrderWithQr' } } }
+        '200':
+          description: Number already active today; existing order returned.
+          content: { application/json: { schema: { $ref: '#/components/schemas/OrderWithQr' } } }
+        '409':
+          description: Number already used and closed today (`order_number_used`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/NoShift' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/device/orders/{order}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [device]
+      operationId: getOrder
+      summary: One order with its events
+      security: [{ deviceToken: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Order'
+                  - type: object
+                    properties:
+                      events:
+                        type: array
+                        items: { $ref: '#/components/schemas/OrderEvent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/device/orders/{order}/qr:
+    post:
+      tags: [device]
+      operationId: reissueQr
+      summary: Show the QR again; issues a fresh token if the old one expired
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/OrderWithQr' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+
+  /api/v1/device/orders/{order}/call:
+    post:
+      tags: [device]
+      operationId: callOrder
+      summary: Call, or call again if already called (FR-BAR-09, FR-CUS-05, FR-CUS-06)
+      description: Returns immediately; pushes are queued. `waiting → called` or `called → called` (call_count + 1).
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActionBody' }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/NoShift' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+
+  /api/v1/device/orders/{order}/complete:
+    post:
+      tags: [device]
+      operationId: completeOrder
+      summary: Complete a called (or waiting) order
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActionBody' }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/NoShift' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+
+  /api/v1/device/orders/{order}/cancel:
+    post:
+      tags: [device]
+      operationId: cancelOrder
+      summary: Cancel with an optional reason (FR-BAR-10)
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/ActionBody'
+                - type: object
+                  properties:
+                    reason:
+                      type: string
+                      enum: [wrong_number, customer_left, duplicate, other]
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/NoShift' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+
+  /api/v1/device/orders/{order}/reopen:
+    post:
+      tags: [device]
+      operationId: reopenOrder
+      summary: Reopen a completed or cancelled order (shift manager only, FR-BAR-14)
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Back to the state it left.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Not a shift manager (`role_required`) or no shift.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409': { $ref: '#/components/responses/InvalidTransition' }
+
+  /api/v1/device/orders/{order}/link-card:
+    post:
+      tags: [device]
+      operationId: linkCardToOrder
+      summary: Barista scans a customer's Wallet card QR to link the order (FR-WAL-10, optional)
+      security: [{ deviceToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [serial]
+              properties:
+                serial: { type: string, example: 7Q2K-91XD }
+      responses:
+        '200':
+          description: Linked
+          content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/device/test-alert:
+    post:
+      tags: [device]
+      operationId: sendTestAlert
+      summary: Create a test order and return its QR so staff can check a phone (FR-BAR-15)
+      security: [{ deviceToken: [] }]
+      responses:
+        '201':
+          description: Test order (not counted in stats)
+          content: { application/json: { schema: { $ref: '#/components/schemas/OrderWithQr' } } }
+
+  # ---------------------------------------------------------------- customer
+  /api/v1/c/config:
+    get:
+      tags: [customer]
+      operationId: getCustomerConfig
+      summary: Public keys the page needs (VAPID, Reverb)
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vapid_public_key: { type: string }
+                  reverb: { $ref: '#/components/schemas/ReverbConfig' }
+
+  /api/v1/c/orders/{token}:
+    parameters:
+      - $ref: '#/components/parameters/OrderToken'
+    get:
+      tags: [customer]
+      operationId: getCustomerOrder
+      summary: Order as the customer sees it (FR-CUS-02, FR-CUS-09)
+      security: [{ orderToken: [] }]
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/CustomerOrder' } } }
+        '410': { $ref: '#/components/responses/TokenExpired' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /api/v1/c/orders/{token}/link:
+    post:
+      tags: [customer]
+      operationId: linkPhone
+      summary: Link this phone to the order (FR-CUS-13)
+      description: |
+        Send `X-Customer-Key` if the phone already has one. Otherwise the backend creates an anonymous customer
+        and returns `customer_key` once; store it (App Clip storage / first-party cookie). Max 3 phones per order.
+      security: [{ orderToken: [] }, { orderToken: [], customerKey: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [platform]
+              properties:
+                platform: { type: string, enum: [ios, android, web] }
+                locale: { type: string, enum: [en, ar] }
+      responses:
+        '200':
+          description: Linked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  customer_key: { type: [string, 'null'], description: Only on first link; null afterwards }
+                  order: { $ref: '#/components/schemas/CustomerOrder' }
+        '409':
+          description: Already 3 phones on this order (`order_link_limit`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410': { $ref: '#/components/responses/TokenExpired' }
+
+  /api/v1/c/orders/{token}/push-targets:
+    post:
+      tags: [customer]
+      operationId: addPushTarget
+      summary: Register where to send alerts (FR-CUS-03)
+      description: If the order is already called, the ready alert is sent to this target at once (FR-CUS-10).
+      security: [{ orderToken: [], customerKey: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ApnsTargetInput'
+                - $ref: '#/components/schemas/LiveActivityTargetInput'
+                - $ref: '#/components/schemas/WebPushTargetInput'
+              discriminator:
+                propertyName: channel
+                mapping:
+                  apns: '#/components/schemas/ApnsTargetInput'
+                  live_activity: '#/components/schemas/LiveActivityTargetInput'
+                  web_push: '#/components/schemas/WebPushTargetInput'
+      responses:
+        '201': { description: Saved }
+        '401':
+          description: Missing or unknown customer key (`customer_key_required`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410': { $ref: '#/components/responses/TokenExpired' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/c/orders/{token}/wallet:
+    post:
+      tags: [customer]
+      operationId: getWalletCard
+      summary: Get the Add-to-Wallet link for this customer (FR-WAL-01)
+      security: [{ orderToken: [], customerKey: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OrderToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [platform]
+              properties:
+                platform: { type: string, enum: [apple, google] }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  serial: { type: string }
+                  apple_pkpass_url: { type: [string, 'null'], format: uri, description: Signed URL, valid 10 minutes }
+                  google_save_url: { type: [string, 'null'], format: uri }
+        '403':
+          description: Venue turned the Wallet offer off (`wallet_disabled`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410': { $ref: '#/components/responses/TokenExpired' }
+
+  /api/v1/c/wallet/apple/{serial}.pkpass:
+    get:
+      tags: [customer]
+      operationId: downloadPkpass
+      summary: Download the signed Apple pass (temporary signed URL)
+      security: []
+      parameters:
+        - name: serial
+          in: path
+          required: true
+          schema: { type: string }
+        - name: expires
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: signature
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The pass
+          content:
+            application/vnd.apple.pkpass:
+              schema: { type: string, format: binary }
+        '403': { description: Bad or expired signature }
+
+  /api/v1/c/broadcasting/auth:
+    post:
+      tags: [customer]
+      operationId: authCustomerChannel
+      summary: Authorise the page for private-order.{publicId} on Reverb
+      security: [{ orderTokenHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [socket_id, channel_name]
+              properties:
+                socket_id: { type: string }
+                channel_name: { type: string, example: private-order.01JD8X3K6Q2M9P7R5T1V4W8Y0Z }
+      responses:
+        '200':
+          description: Pusher-protocol auth signature
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  auth: { type: string }
+        '403': { description: Token does not match the channel }
+
+  # ------------------------------------------------------------ apple wallet
+  /wallet/apple/v1/devices/{deviceLibraryIdentifier}/registrations/{passTypeIdentifier}/{serialNumber}:
+    parameters:
+      - { name: deviceLibraryIdentifier, in: path, required: true, schema: { type: string } }
+      - { name: passTypeIdentifier, in: path, required: true, schema: { type: string } }
+      - { name: serialNumber, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [apple-wallet]
+      operationId: appleRegisterDevice
+      summary: Apple registers a device for pass updates
+      security: [{ applePass: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pushToken]
+              properties:
+                pushToken: { type: string }
+      responses:
+        '201': { description: Registered }
+        '200': { description: Already registered }
+        '401': { description: Bad authentication token }
+    delete:
+      tags: [apple-wallet]
+      operationId: appleUnregisterDevice
+      summary: Apple unregisters a device (card removed)
+      security: [{ applePass: [] }]
+      responses:
+        '200': { description: Unregistered }
+        '401': { description: Bad authentication token }
+
+  /wallet/apple/v1/devices/{deviceLibraryIdentifier}/registrations/{passTypeIdentifier}:
+    get:
+      tags: [apple-wallet]
+      operationId: appleListUpdatedPasses
+      summary: Serial numbers of this device's passes updated since a tag
+      security: []
+      parameters:
+        - { name: deviceLibraryIdentifier, in: path, required: true, schema: { type: string } }
+        - { name: passTypeIdentifier, in: path, required: true, schema: { type: string } }
+        - { name: passesUpdatedSince, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: Updated passes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  serialNumbers: { type: array, items: { type: string } }
+                  lastUpdated: { type: string }
+        '204': { description: No updates }
+
+  /wallet/apple/v1/passes/{passTypeIdentifier}/{serialNumber}:
+    get:
+      tags: [apple-wallet]
+      operationId: appleGetLatestPass
+      summary: Latest version of a pass
+      security: [{ applePass: [] }]
+      parameters:
+        - { name: passTypeIdentifier, in: path, required: true, schema: { type: string } }
+        - { name: serialNumber, in: path, required: true, schema: { type: string } }
+        - { name: If-Modified-Since, in: header, schema: { type: string } }
+      responses:
+        '200':
+          description: The pass, with a Last-Modified header
+          content:
+            application/vnd.apple.pkpass:
+              schema: { type: string, format: binary }
+        '304': { description: Not modified }
+        '401': { description: Bad authentication token }
+
+  /wallet/apple/v1/log:
+    post:
+      tags: [apple-wallet]
+      operationId: appleLog
+      summary: Apple sends error logs about our passes
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                logs: { type: array, items: { type: string } }
+      responses:
+        '200': { description: Logged }
+
+  # ---------------------------------------------------------------- webhooks
+  /wallet/google/callback:
+    post:
+      tags: [webhooks]
+      operationId: googleWalletCallback
+      summary: Google Wallet save / delete callback (signature verified)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                signature: { type: string }
+                intermediateSigningKey: { type: object }
+                protocolVersion: { type: string, example: ECv2SigningOnly }
+                signedMessage: { type: string, description: 'JSON: classId, objectId, eventType (save|del), nonce' }
+      responses:
+        '200': { description: Accepted }
+        '400': { description: Bad signature }
+
+  /webhooks/payments/{gateway}:
+    post:
+      tags: [webhooks]
+      operationId: paymentWebhook
+      summary: Payment gateway events (paid, failed, refunded)
+      security: []
+      parameters:
+        - name: gateway
+          in: path
+          required: true
+          schema: { type: string, enum: [tap, paytabs, stripe] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: Accepted }
+        '400': { description: Bad signature }
+
+components:
+  securitySchemes:
+    deviceToken:
+      type: http
+      scheme: bearer
+      description: Sanctum token returned by /device/pair (ability `device`).
+    orderToken:
+      type: apiKey
+      in: query
+      name: token
+      description: |
+        Documentation only — the order token is the `{token}` path segment (22-char base62 from the QR).
+        It is hashed and checked against order_tokens; expired = 410.
+    orderTokenHeader:
+      type: apiKey
+      in: header
+      name: X-Order-Token
+    customerKey:
+      type: apiKey
+      in: header
+      name: X-Customer-Key
+      description: Anonymous key returned by /link on the phone's first link.
+    applePass:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 'Value: `ApplePass {authenticationToken}`'
+
+  parameters:
+    OrderId:
+      name: order
+      in: path
+      required: true
+      description: Order public ID (ULID)
+      schema: { type: string, minLength: 26, maxLength: 26 }
+    OrderToken:
+      name: token
+      in: path
+      required: true
+      description: Token from the QR URL https://{APP_DOMAIN}/o/{token}
+      schema: { type: string, pattern: '^[0-9A-Za-z]{22}$' }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: UUID per tap; replays within 24 h return the first response (FR-BAR-13).
+      schema: { type: string, format: uuid }
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid token (`unauthenticated`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    DeviceBlocked:
+      description: Device unpaired, branch inactive or subscription ended (`device_unpaired`, `subscription_inactive`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NoShift:
+      description: No staff shift open on this tablet (`shift_required`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Not found or not in this branch (`not_found`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    InvalidTransition:
+      description: Action not allowed from the current status (`invalid_transition`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    TokenExpired:
+      description: QR token expired or revoked (`token_expired`). No order data is returned.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ValidationError:
+      description: Validation failed (`validation_failed`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    TooManyRequests:
+      description: Rate limited (`rate_limited`); see Retry-After.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  schemas:
+    Error:
+      type: object
+      required: [message, code]
+      properties:
+        message: { type: string, example: This number was already used today. }
+        code:
+          type: string
+          example: order_number_used
+          description: |
+            unauthenticated, device_unpaired, subscription_inactive, shift_required, role_required,
+            pin_invalid, staff_locked, pairing_code_invalid, not_found, invalid_transition,
+            order_number_used, order_link_limit, token_expired, customer_key_required, wallet_disabled,
+            validation_failed, rate_limited
+        errors:
+          type: object
+          additionalProperties: { type: array, items: { type: string } }
+        meta:
+          type: object
+          additionalProperties: true
+          description: e.g. attempts_left, locked_until, existing order
+
+    OrderStatus:
+      type: string
+      enum: [waiting, called, completed, cancelled]
+
+    Order:
+      type: object
+      required: [id, number, status, business_date, call_count, linked, created_at]
+      properties:
+        id: { type: string, description: ULID, example: 01JD8X3K6Q2M9P7R5T1V4W8Y0Z }
+        number: { type: string, example: '125' }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        source: { type: string, enum: [typed, next] }
+        business_date: { type: string, format: date }
+        call_count: { type: integer, minimum: 0 }
+        linked: { type: boolean }
+        linked_platforms:
+          type: array
+          items: { type: string, enum: [ios, android, web] }
+        has_wallet_card: { type: boolean }
+        created_at: { type: string, format: date-time }
+        first_called_at: { type: [string, 'null'], format: date-time }
+        last_called_at: { type: [string, 'null'], format: date-time }
+        completed_at: { type: [string, 'null'], format: date-time }
+        cancelled_at: { type: [string, 'null'], format: date-time }
+        cancel_reason:
+          type: [string, 'null']
+          enum: [wrong_number, customer_left, duplicate, other, day_closed, null]
+        auto_completed: { type: boolean }
+        created_by: { type: [string, 'null'], description: Staff name }
+
+    OrderWithQr:
+      allOf:
+        - $ref: '#/components/schemas/Order'
+        - type: object
+          required: [qr]
+          properties:
+            qr:
+              type: object
+              required: [url, expires_at]
+              properties:
+                url: { type: string, format: uri, example: 'https://nad.example/o/4fGh7Kq2Lm9Np3Rs5Tv8Wx' }
+                expires_at: { type: string, format: date-time }
+
+    OrderCounts:
+      type: object
+      properties:
+        waiting: { type: integer }
+        called: { type: integer }
+        completed_today: { type: integer }
+        cancelled_today: { type: integer }
+
+    OrderEvent:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [created, qr_shown, linked, called, called_again, completed, auto_completed, cancelled, reopened]
+        occurred_at: { type: string, format: date-time }
+        staff: { type: [string, 'null'] }
+        meta: { type: [object, 'null'], additionalProperties: true }
+
+    ActionBody:
+      type: object
+      properties:
+        occurred_at:
+          type: string
+          format: date-time
+          description: Device time of the tap, sent when replaying offline actions.
+
+    CustomerOrder:
+      type: object
+      required: [id, number, status, branding]
+      properties:
+        id: { type: string, description: 'Public ID, used for the private-order.{id} channel' }
+        number: { type: string }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        call_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        called_at: { type: [string, 'null'], format: date-time }
+        completed_at: { type: [string, 'null'], format: date-time }
+        cancelled_at: { type: [string, 'null'], format: date-time }
+        timezone: { type: string, example: Asia/Dubai }
+        locale: { type: string, enum: [en, ar] }
+        branding: { $ref: '#/components/schemas/Branding' }
+        branch_name: { type: string }
+        offer_wallet: { type: boolean }
+        has_wallet_card: { type: boolean }
+
+    Branding:
+      type: object
+      description: NAD branding on Basic; venue branding on Branded (BR-08).
+      properties:
+        mode: { type: string, enum: [nad, venue] }
+        name: { type: string, example: NAD }
+        name_ar: { type: [string, 'null'] }
+        logo_url: { type: [string, 'null'], format: uri }
+        color: { type: string, example: '#0B1414' }
+        show_powered_by: { type: boolean }
+
+    Bootstrap:
+      type: object
+      properties:
+        server_time: { type: string, format: date-time }
+        device: { $ref: '#/components/schemas/Device' }
+        venue:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            name_ar: { type: [string, 'null'] }
+            plan: { type: string, enum: [basic, branded] }
+        branch:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            name_ar: { type: [string, 'null'] }
+            timezone: { type: string }
+            business_date: { type: string, format: date }
+            next_number: { type: string, example: '126' }
+        branding: { $ref: '#/components/schemas/Branding' }
+        settings:
+          type: object
+          properties:
+            version: { type: integer }
+            qr_ttl_minutes: { type: integer }
+            call_again_reminder_seconds: { type: integer }
+            auto_complete_minutes: { type: [integer, 'null'] }
+            ready_sound: { type: string }
+        staff:
+          type: array
+          items: { $ref: '#/components/schemas/Staff' }
+        current_shift: { oneOf: [{ $ref: '#/components/schemas/Shift' }, { type: 'null' }] }
+        reverb: { $ref: '#/components/schemas/ReverbConfig' }
+
+    ReverbConfig:
+      type: object
+      properties:
+        key: { type: string }
+        host: { type: string }
+        port: { type: integer, example: 443 }
+        scheme: { type: string, example: https }
+        auth_endpoint: { type: string, example: /broadcasting/auth }
+
+    Device:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string, example: T-0042 }
+        name: { type: string }
+        platform: { type: string, enum: [android, ipados] }
+        branch_id: { type: string }
+
+    Staff:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        initial: { type: string, example: S }
+        role: { type: string, enum: [barista, shift_manager] }
+        locked_until: { type: [string, 'null'], format: date-time }
+
+    Shift:
+      type: object
+      properties:
+        id: { type: string }
+        staff: { $ref: '#/components/schemas/Staff' }
+        started_at: { type: string, format: date-time }
+
+    ApnsTargetInput:
+      type: object
+      required: [channel, token, environment]
+      properties:
+        channel: { type: string, const: apns }
+        token: { type: string, description: APNs device token (hex) }
+        environment: { type: string, enum: [sandbox, production] }
+
+    LiveActivityTargetInput:
+      type: object
+      required: [channel, token, environment]
+      properties:
+        channel: { type: string, const: live_activity }
+        token: { type: string, description: Live Activity push token (hex) }
+        environment: { type: string, enum: [sandbox, production] }
+
+    WebPushTargetInput:
+      type: object
+      required: [channel, endpoint, keys]
+      properties:
+        channel: { type: string, const: web_push }
+        endpoint: { type: string, format: uri }
+        keys:
+          type: object
+          required: [p256dh, auth]
+          properties:
+            p256dh: { type: string }
+            auth: { type: string }
